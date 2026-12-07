@@ -199,7 +199,7 @@ def test_portal_login_and_week_paging(monkeypatch, tmp_path):
         if "CCCLogin" in url and method == "POST":
             ok = data.get("ctl00$txtUsername") == "u" and data.get("ctl00$txtPassword") == "p" and "ctl00$btnLogin" in data
             state["authed"] = ok
-            return FakeResp(c.timetable_url if ok else url, PAGE if ok else LOGIN)
+            return FakeResp(c.timetable_url("2627") if ok else url, PAGE if ok else LOGIN)
         if not state["authed"]:
             return FakeResp("https://x/ParentPortal/_CCC/Authentication/CCCLogin.aspx?ReturnUrl=y", LOGIN)
         if method == "POST":
@@ -210,7 +210,7 @@ def test_portal_login_and_week_paging(monkeypatch, tmp_path):
 
     monkeypatch.setattr(sync.requests.Session, "request", fake_request)
     p = sync.Portal(c, sync.Debug(tmp_path))
-    p.login()
+    p.login("2627")
     assert state["authed"]
     assert sync.parse_week(p.fetch_week(MONDAY), MONDAY).lessons
     assert sync.parse_week(p.fetch_week(date(2026, 12, 14)), date(2026, 12, 14)).ok
@@ -223,7 +223,7 @@ def test_bad_password_reported(monkeypatch, tmp_path):
     monkeypatch.setattr(sync.requests.Session, "request",
                         lambda self, m, url, **kw: FakeResp("https://x/ParentPortal/_CCC/Authentication/CCCLogin.aspx", LOGIN))
     try:
-        sync.Portal(c, sync.Debug(tmp_path)).login()
+        sync.Portal(c, sync.Debug(tmp_path)).login("2627")
     except sync.PortalError as e:
         assert "Login rejected" in str(e)
     else:
@@ -258,3 +258,121 @@ def test_service_account_env_rejects_garbage():
         except sync.ConfigError:
             continue
         raise AssertionError(f"accepted {bad!r}")
+
+
+def test_academic_year_auto_and_fixed():
+    c = cfg()
+    c.academic_year_id = "auto"
+    assert c.year_for(date(2026, 12, 7)) == "2627"
+    assert c.year_for(date(2027, 7, 26)) == "2627"
+    assert c.year_for(date(2027, 8, 2)) == "2728"
+    assert c.year_for(date(2099, 9, 7)) == "9900"
+    c.academic_year_id = "2526"
+    assert c.year_for(date(2027, 9, 6)) == "2526"
+    assert c.in_summer_break(date(2027, 8, 1)) and not c.in_summer_break(date(2027, 12, 7))
+
+
+class FakeCal:
+    def __init__(self):
+        self.events, self.applied = [], []
+
+    def list(self, start, end):
+        return list(self.events)
+
+    def apply(self, a):
+        self.applied.append(a)
+
+
+def _run(monkeypatch, tmp_path, today, handler, events=(), **env):
+    """Run run_once against a fake portal (handler(method, url, data) -> FakeResp) and a fake calendar."""
+    c = cfg()
+    c.data_dir = tmp_path
+    c.academic_year_id = "auto"
+    for k, v in env.items():
+        setattr(c, k, v)
+    cal = FakeCal()
+    cal.events = list(events)
+
+    class FixedDT(sync.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return sync.datetime.combine(today, sync.datetime.min.time(), tz)
+
+    monkeypatch.setattr(sync, "datetime", FixedDT)
+    monkeypatch.setattr(sync, "GoogleCalendar", lambda cfg: cal)
+    monkeypatch.setattr(sync.time, "sleep", lambda s: None)
+    monkeypatch.setattr(sync.requests.Session, "request",
+                        lambda self, method, url, timeout=None, data=None, **kw: handler(method, url, dict(data or {})))
+    return c, cal
+
+
+def _portal(pages_by_year, unavailable_years=()):
+    """Fake portal already signed in; pages_by_year[year][monday] -> lessons dict for build_page."""
+    def handler(method, url, data):
+        year = url.split("academicyearid=")[1][:4] if "academicyearid=" in url else None
+        if method == "GET":
+            if year in unavailable_years:
+                return FakeResp("https://x/ParentPortal/Index/StudentSelection.aspx", "<html>Select a student</html>")
+            handler.year = year
+            return FakeResp(url, build_page(date(2026, 12, 7), {}))
+        d, m, y = map(int, data["ctl00$txtDate"].split("/"))
+        monday = date(y, m, d)
+        return FakeResp(url, build_page(monday, pages_by_year.get(handler.year, {}).get(monday, {})))
+    return handler
+
+
+ONE = {(0, "09:00"): ("09:00", "10:30", VEH + " SP001-A")}
+
+
+def test_year_switch_and_unpublished_next_year(monkeypatch, tmp_path):
+    # late July: first weeks in 26/27, later weeks in 27/28 which isn't published yet
+    weeks = {date(2027, 7, 12) + sync.timedelta(weeks=i): ONE for i in range(2)}
+    c, cal = _run(monkeypatch, tmp_path, date(2027, 7, 12), _portal({"2627": weeks}, unavailable_years={"2728"}))
+    assert sync.run_once(c) == 0
+    inserted = [a for a in cal.applied if a["op"] == "insert"]
+    assert len(inserted) == 2
+
+
+def test_empty_term_time_window_changes_nothing(monkeypatch, tmp_path):
+    existing = dict(sync.event_body(sync.parse_week(PAGE, MONDAY).lessons[0], cfg()), id="keep")
+    c, cal = _run(monkeypatch, tmp_path, date(2026, 12, 7), _portal({}), events=[existing])
+    try:
+        sync.run_once(c)
+    except sync.PortalError as e:
+        assert "calendar left unchanged" in str(e)
+    else:
+        raise AssertionError("expected PortalError")
+    assert cal.applied == []
+
+
+def test_empty_summer_window_is_fine(monkeypatch, tmp_path):
+    c, cal = _run(monkeypatch, tmp_path, date(2027, 8, 2), _portal({}))
+    assert sync.run_once(c) == 0
+
+
+def test_outage_retries_then_alerts(monkeypatch, tmp_path):
+    def down(method, url, data):
+        return FakeResp(url, "Service Unavailable", 503)
+    c, cal = _run(monkeypatch, tmp_path, date(2026, 12, 7), down)
+    c.alert_after = 3
+    pings = []
+    monkeypatch.setattr(sync, "ping", lambda cfg, suffix="", body="": pings.append(suffix))
+    monkeypatch.setattr(sync, "notify", lambda *a: pings.append("ntfy"))
+    lf = sync.setup_logging(c)
+    assert sync.guarded_run(c, lf) == "retry" and "/fail" not in pings
+    assert sync.guarded_run(c, lf) == "retry" and "/fail" not in pings
+    assert sync.guarded_run(c, lf) == "retry" and "/fail" in pings and "ntfy" in pings
+    assert cal.applied == []
+    # portal back: success resets the counter
+    up = _portal({"2627": {MONDAY: ONE}})
+    monkeypatch.setattr(sync.requests.Session, "request",
+                        lambda self, method, url, timeout=None, data=None, **kw: up(method, url, dict(data or {})))
+    assert sync.guarded_run(c, lf) == "ok"
+    assert sync.FailureCounter(tmp_path).get() == 0
+
+
+def test_retry_sleep_is_capped_by_schedule():
+    c = cfg()
+    c.run_hours, c.retry_minutes = [6, 18], 60
+    now = sync.datetime(2026, 12, 7, 17, 30, tzinfo=c.tz)
+    assert sync.next_scheduled(c, now).hour == 18

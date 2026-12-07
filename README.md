@@ -28,7 +28,16 @@ with the student and parents and everyone sees the same, current timetable.
 3. Reads the grid (`table#…tbltimetable`), working out each lesson's day from its column.
 4. Compares with events already in the calendar in that date range and applies the differences.
 
-Weeks that fail to load are never used to delete anything; the run is reported as failed and retried next time.
+Safety rules:
+
+- A week that fails to load is never used to delete anything.
+- **Portal outages:** if the portal is down, times out or returns server errors, the calendar is left as it was and the
+  run is retried after `RETRY_MINUTES` (60). You're only alerted once it has failed `ALERT_AFTER_FAILURES` (3) runs in a
+  row, i.e. after about two hours, so the odd blip doesn't email you. Other errors (wrong password, page changed) alert straight away.
+- **Academic years:** with `ACADEMIC_YEAR_ID=auto` each week is fetched under the academic year it falls in
+  (August–July), so it switches to the new year by itself in September. Weeks in a year the college hasn't published yet count as empty.
+- **Empty window guard:** if *every* week comes back empty outside the summer break, something is wrong (wrong year,
+  changed page, enrolment ended), so it changes nothing and alerts you instead of clearing the calendar.
 
 ---
 
@@ -45,6 +54,8 @@ Sign in to the portal, open **Lesson Timetable** and copy the address. It looks 
 https://portal.example-college.ac.uk/ParentPortal/pages/ilp/prosolution/26_1/pstimetable.aspx?studentref=AbCdEf123&academicyearid=2627
 └──────────── PORTAL_BASE_URL ───────────────┘└────────── TIMETABLE_PATH ──────────┘            └ STUDENT_REF ┘                └ ACADEMIC_YEAR_ID
 ```
+
+`ACADEMIC_YEAR_ID` can be left as `auto` – the number is just the two years (`2627` = 2026/27) and is worked out from the date.
 
 ### 2. Create the calendar
 
@@ -91,8 +102,8 @@ Keep it on the clipboard for step 6, then delete the downloaded file.
 
 **healthchecks.io** (free) catches both failed runs *and* the container silently not running:
 
-1. Sign up → **Add Check** → Schedule: **Cron** `0 6,18 * * *` (match `RUN_HOURS`), time zone `Europe/London`, grace time **2 hours**
-   (the portal can be very slow).
+1. Sign up → **Add Check** → Schedule: **Cron** `0 6,18 * * *` (match `RUN_HOURS`), time zone `Europe/London`, grace time **3 hours**
+   (covers a slow portal and the hourly retries during a short outage).
 2. Copy the ping URL (`https://hc-ping.com/…`) for `HEALTHCHECK_URL`.
 3. It emails you on failure; the failure email includes that run's log.
 
@@ -116,7 +127,7 @@ Optional phone push: install the ntfy app, subscribe to a long random topic name
          PORTAL_USERNAME: ''
          PORTAL_PASSWORD: ''
          STUDENT_REF: ''
-         ACADEMIC_YEAR_ID: ''
+         ACADEMIC_YEAR_ID: 'auto'
          GOOGLE_CALENDAR_ID: ''
          GOOGLE_SERVICE_ACCOUNT_JSON: ''
          TITLE_MAP: ''
@@ -176,7 +187,7 @@ In a `.env` file values aren't quoted and `$` needs no escaping.
 | Pause | stop the application | `docker compose stop` |
 | Update to the latest version | **Edit → Recreate → Update** (with `pull_policy: always` it fetches the newest image); occasionally remove old images under **Images** | `docker compose pull && docker compose up -d` |
 | Change a setting | **Edit → Recreate**, change the YAML, **Update** | edit `.env`, then `docker compose up -d` |
-| New academic year | change `ACADEMIC_YEAR_ID` (e.g. `2627` → `2728`) and check the timetable link still matches `TIMETABLE_PATH` | same |
+| New academic year | nothing with `ACADEMIC_YEAR_ID: 'auto'`. In September check the calendar has filled in; if the college upgraded the portal, the timetable link's `26_1` part may have changed – update `TIMETABLE_PATH` | same |
 
 Every push to `main` publishes `:latest`, and each build is also tagged `sha-<commit>`, so you can pin to a
 known-good version by using that tag in place of `latest`.
@@ -199,7 +210,9 @@ Plus the full log in `logs/sync.log` (rotated, last ~5 MB). Both are in the data
 | Symptom | Likely cause |
 |---|---|
 | `Login rejected` | password changed / account locked – try signing in on the website |
-| `Portal unreachable after 3 attempts` | portal down or very slow; raise `HTTP_TIMEOUT` (default 180 s) |
+| `Portal unavailable N times in a row` | the portal has been down for a while; nothing to do unless it persists – it keeps retrying hourly |
+| `No lessons found in any of the next N weeks…` | wrong `STUDENT_REF`/`ACADEMIC_YEAR_ID`, the page changed, or the student's timetable has ended. The calendar is left untouched |
+| `Portal unreachable after 3 attempts` (in the log) | portal down or very slow; retried automatically. If it's just slow, raise `HTTP_TIMEOUT` (default 180 s) |
 | `no 'Week Beginning' date box` / `timetable table not found` | the college upgraded the portal and the page changed – check `TIMETABLE_PATH` against your timetable link, then look at the saved HTML |
 | `portal returned week of X, asked for Y` | the week picker ignored the date; look at the saved week HTML |
 | Lessons on the wrong day or missing fields | compare `parsed.json` with the saved week HTML |
@@ -217,7 +230,8 @@ The debug files contain the student's personal details (name, photo URL, timetab
 |---|---|---|
 | `PORTAL_BASE_URL` | – | e.g. `https://…/ParentPortal` |
 | `PORTAL_USERNAME` / `PORTAL_PASSWORD` | – | portal login |
-| `STUDENT_REF`, `ACADEMIC_YEAR_ID` | – | from the timetable link |
+| `STUDENT_REF` | – | from the timetable link |
+| `ACADEMIC_YEAR_ID` | `auto` | `auto`, or a fixed id like `2627` |
 | `TIMETABLE_PATH` | `pages/ilp/prosolution/26_1/pstimetable.aspx` | |
 | `GOOGLE_CALENDAR_ID` | – | |
 | `GOOGLE_SERVICE_ACCOUNT_JSON` | empty | service account key, base64 or raw JSON; takes priority over the file |
@@ -227,6 +241,9 @@ The debug files contain the student's personal details (name, photo URL, timetab
 | `TZ` | `Europe/London` | |
 | `TITLE_MAP` | empty | `needle=Title;needle2=Title2` |
 | `DRY_RUN` | `false` | |
+| `SUMMER_BREAK` | `07-15:09-10` | `MM-DD:MM-DD` when an all-empty window is expected |
+| `RETRY_MINUTES` | `60` | wait before retrying after a portal outage |
+| `ALERT_AFTER_FAILURES` | `3` | outage runs in a row before alerting |
 | `HEALTHCHECK_URL`, `NTFY_URL` | empty | alerts |
 | `HTTP_TIMEOUT` | `180` | seconds per request |
 | `DEBUG` | empty | `1` for verbose logs |

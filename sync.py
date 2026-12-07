@@ -54,6 +54,14 @@ class PortalError(Exception):
     pass
 
 
+class PortalUnavailable(PortalError):
+    """Portal down, timing out or returning server errors: worth retrying later."""
+
+
+class YearUnavailable(PortalError):
+    """The portal has no timetable page for this academic year (yet)."""
+
+
 @dataclass
 class Config:
     base_url: str
@@ -73,6 +81,9 @@ class Config:
     ntfy_url: str
     title_map: list[tuple[str, str]]
     timeout: int
+    summer_break: tuple[tuple[int, int], tuple[int, int]]
+    retry_minutes: int
+    alert_after: int
 
     @classmethod
     def load(cls, need_google: bool = True) -> "Config":
@@ -87,7 +98,7 @@ class Config:
             username=env("PORTAL_USERNAME", required=True),
             password=env("PORTAL_PASSWORD", required=True),
             student_ref=env("STUDENT_REF", required=True),
-            academic_year_id=env("ACADEMIC_YEAR_ID", required=True),
+            academic_year_id=env("ACADEMIC_YEAR_ID", "auto").strip().lower(),
             timetable_path=env("TIMETABLE_PATH", "pages/ilp/prosolution/26_1/pstimetable.aspx").strip("/"),
             calendar_id=env("GOOGLE_CALENDAR_ID", required=need_google),
             service_account_file=env("GOOGLE_SERVICE_ACCOUNT_FILE", "/data/service-account.json"),
@@ -100,12 +111,34 @@ class Config:
             ntfy_url=env("NTFY_URL", ""),
             title_map=title_map,
             timeout=int(env("HTTP_TIMEOUT", "180")),
+            summer_break=parse_summer_break(env("SUMMER_BREAK", "07-15:09-10")),
+            retry_minutes=int(env("RETRY_MINUTES", "60")),
+            alert_after=max(1, int(env("ALERT_AFTER_FAILURES", "3"))),
         )
 
-    @property
-    def timetable_url(self) -> str:
+    def year_for(self, d: date) -> str:
+        """ProSolution academic year id for a date, e.g. 2627 for Sep 2026 - Jul 2027."""
+        if self.academic_year_id not in ("", "auto"):
+            return self.academic_year_id
+        start = d.year if d.month >= 8 else d.year - 1
+        return f"{start % 100:02d}{(start + 1) % 100:02d}"
+
+    def timetable_url(self, year_id: str) -> str:
         return (f"{self.base_url}/{self.timetable_path}"
-                f"?studentref={self.student_ref}&academicyearid={self.academic_year_id}")
+                f"?studentref={self.student_ref}&academicyearid={year_id}")
+
+    def in_summer_break(self, d: date) -> bool:
+        (sm, sd), (em, ed) = self.summer_break
+        return (sm, sd) <= (d.month, d.day) <= (em, ed)
+
+
+def parse_summer_break(value: str) -> tuple[tuple[int, int], tuple[int, int]]:
+    try:
+        a, b = value.split(":")
+        (am, ad), (bm, bd) = (tuple(int(x) for x in part.split("-")) for part in (a, b))
+        return (am, ad), (bm, bd)
+    except ValueError as e:
+        raise ConfigError(f"SUMMER_BREAK must look like 07-15:09-10, got {value!r}") from e
 
 
 # --------------------------------------------------------------------------- model
@@ -135,6 +168,7 @@ class WeekResult:
     ok: bool
     lessons: list[Lesson] = field(default_factory=list)
     note: str = ""
+    transient: bool = False   # failed because the portal was unavailable
 
 
 # --------------------------------------------------------------------------- debug dump
@@ -219,6 +253,7 @@ class Portal:
             f"Chrome/124.0 Safari/537.36 {TOOL_TAG}/{VERSION}")
         self.page: BeautifulSoup | None = None
         self.page_url = ""
+        self.year: str | None = None
 
     def _req(self, method: str, url: str, **kw) -> requests.Response:
         last: Exception | None = None
@@ -233,19 +268,19 @@ class Portal:
                 last = e
                 log.warning("%s %s failed (attempt %d/3): %s", method, url.split("?")[0], attempt, e)
                 time.sleep(10 * attempt)
-        raise PortalError(f"Portal unreachable after 3 attempts: {last}")
+        raise PortalUnavailable(f"Portal unreachable after 3 attempts: {last}")
 
     @staticmethod
     def _is_login_page(soup: BeautifulSoup, url: str) -> bool:
         return "login" in url.lower() or soup.find("input", attrs={"type": "password"}) is not None
 
-    def login(self) -> None:
+    def login(self, year_id: str) -> None:
         log.info("Opening timetable page (portal is slow, this can take a while)…")
-        r = self._req("GET", self.cfg.timetable_url)
+        r = self._req("GET", self.cfg.timetable_url(year_id))
         soup = BeautifulSoup(r.text, "html.parser")
         if not self._is_login_page(soup, r.url):
             log.info("Already signed in")
-            self.page, self.page_url = soup, r.url
+            self.page, self.page_url, self.year = soup, r.url, year_id
             return
         self.debug.save("login-page.html", r.text)
         pw = soup.find("input", attrs={"type": "password"})
@@ -283,17 +318,35 @@ class Portal:
         log.info("Signed in")
         # the portal normally redirects back to ReturnUrl; make sure we're on the timetable
         if "pstimetable" not in r2.url.lower():
-            r2 = self._req("GET", self.cfg.timetable_url)
+            r2 = self._req("GET", self.cfg.timetable_url(year_id))
             soup2 = BeautifulSoup(r2.text, "html.parser")
             if self._is_login_page(soup2, r2.url):
                 raise PortalError("Signed in but the timetable page still asks for a login")
-        self.page, self.page_url = soup2, r2.url
+        self.page, self.page_url, self.year = soup2, r2.url, year_id
+
+    @staticmethod
+    def _date_box(soup: BeautifulSoup) -> Tag | None:
+        return (soup.find("input", attrs={"placeholder": re.compile("dd/mm/yyyy", re.I)})
+                or soup.find("input", attrs={"name": re.compile(r"date|week", re.I), "type": "text"}))
+
+    def open_year(self, year_id: str) -> None:
+        """Switch to another academic year's timetable page (new GET, fresh form state)."""
+        if self.year == year_id:
+            return
+        log.info("Switching to academic year %s/%s", year_id[:2], year_id[2:])
+        r = self._req("GET", self.cfg.timetable_url(year_id))
+        soup = BeautifulSoup(r.text, "html.parser")
+        if self._is_login_page(soup, r.url):
+            raise PortalError("Session expired while switching academic year")
+        if "pstimetable" not in r.url.lower() or self._date_box(soup) is None:
+            self.debug.save(f"year-{year_id}-unavailable.html", r.text)
+            raise YearUnavailable(f"no timetable page for academic year {year_id}")
+        self.page, self.page_url, self.year = soup, r.url, year_id
 
     def fetch_week(self, monday: date) -> str:
         """Post the 'Week Beginning' form for the given Monday and return the HTML."""
         assert self.page is not None
-        date_input = (self.page.find("input", attrs={"placeholder": re.compile("dd/mm/yyyy", re.I)})
-                      or self.page.find("input", attrs={"name": re.compile(r"date|week", re.I), "type": "text"}))
+        date_input = self._date_box(self.page)
         if not date_input:
             self.debug.save("no-date-box.html", str(self.page))
             raise PortalError("Timetable page has no 'Week Beginning' date box – page layout may have changed")
@@ -624,18 +677,27 @@ def mondays(cfg: Config) -> list[date]:
 def run_once(cfg: Config, dry_run: bool = False, check_login_only: bool = False) -> int:
     debug = Debug(cfg.data_dir)
     portal = Portal(cfg, debug)
-    portal.login()
+    weeks = mondays(cfg)
+    first_year = cfg.year_for(weeks[0])
+    portal.login(first_year)
     if check_login_only:
         log.info("Login OK")
         return 0
 
     results: list[WeekResult] = []
-    for monday in mondays(cfg):
-        log.info("Fetching week beginning %s…", monday.strftime("%d %b %Y"))
+    for monday in weeks:
+        year = cfg.year_for(monday)
+        log.info("Fetching week beginning %s (year %s/%s)…", monday.strftime("%d %b %Y"), year[:2], year[2:])
         try:
+            portal.open_year(year)
             html = portal.fetch_week(monday)
             debug.save(f"week-{monday}.html", html)
             res = parse_week(html, monday)
+        except YearUnavailable as e:
+            # next year's timetable not published yet: nothing to show, not an error
+            res = WeekResult(monday, year != first_year, [], str(e))
+        except PortalUnavailable as e:
+            res = WeekResult(monday, False, [], str(e), transient=True)
         except PortalError as e:
             res = WeekResult(monday, False, [], str(e))
         results.append(res)
@@ -645,9 +707,17 @@ def run_once(cfg: Config, dry_run: bool = False, check_login_only: bool = False)
                                 "lessons": [asdict(l) for l in r.lessons]} for r in results])
     good = [r for r in results if r.ok]
     if not good:
+        if all(r.transient for r in results):
+            raise PortalUnavailable("Portal unavailable – no weeks could be read")
         raise PortalError("No weeks could be read from the portal – see debug/latest")
 
     lessons = [l for r in good for l in r.lessons]
+    today = datetime.now(cfg.tz).date()
+    if not lessons and len(results) >= 4 and not cfg.in_summer_break(today):
+        # Six empty weeks in term time almost certainly means the wrong academic year, a changed
+        # page or a lost enrolment, not a holiday. Stop before deleting anything.
+        raise PortalError(f"No lessons found in any of the next {len(results)} weeks outside the summer break – "
+                          "calendar left unchanged. Check ACADEMIC_YEAR_ID/STUDENT_REF and debug/latest")
     window_start = datetime.combine(results[0].monday, datetime.min.time(), cfg.tz)
     window_end = datetime.combine(results[-1].monday + timedelta(days=7), datetime.min.time(), cfg.tz)
 
@@ -672,7 +742,8 @@ def run_once(cfg: Config, dry_run: bool = False, check_login_only: bool = False)
 
     failed = [r for r in results if not r.ok]
     if failed:
-        raise PortalError("Some weeks could not be read: " + "; ".join(f"{r.monday}: {r.note}" for r in failed))
+        msg = "Some weeks could not be read: " + "; ".join(f"{r.monday}: {r.note}" for r in failed)
+        raise (PortalUnavailable if all(r.transient for r in failed) else PortalError)(msg)
     return 0
 
 
@@ -693,35 +764,77 @@ def setup_logging(cfg: Config) -> Path:
     return logfile
 
 
-def guarded_run(cfg: Config, logfile: Path, **kw) -> int:
+class FailureCounter:
+    """Consecutive 'portal unavailable' runs, kept in DATA_DIR so it survives restarts."""
+
+    def __init__(self, data_dir: Path):
+        self.path = data_dir / "state.json"
+
+    def get(self) -> int:
+        try:
+            return int(json.loads(self.path.read_text()).get("consecutive_unavailable", 0))
+        except (OSError, ValueError):
+            return 0
+
+    def set(self, n: int) -> None:
+        try:
+            self.path.write_text(json.dumps({"consecutive_unavailable": n}))
+        except OSError as e:
+            log.warning("Could not save state: %s", e)
+
+
+def guarded_run(cfg: Config, logfile: Path, **kw) -> str:
+    """Run once and report. Returns 'ok', 'retry' (portal unavailable, not alerted yet) or 'fail'."""
     started = time.monotonic()
     mark = logfile.stat().st_size if logfile.exists() else 0
+    counter = FailureCounter(cfg.data_dir)
     ping(cfg, "/start")
-    try:
-        rc = run_once(cfg, **kw)
-        log.info("Finished OK in %.0fs", time.monotonic() - started)
-        ping(cfg)
-        return rc
-    except Exception as e:  # noqa: BLE001 – report anything
-        log.error("SYNC FAILED: %s", e)
-        log.debug(traceback.format_exc())
+
+    def report(e: Exception) -> None:
         with open(logfile, "rb") as f:
             f.seek(mark)
             tail = f.read().decode("utf-8", "replace")
         ping(cfg, "/fail", tail + "\n" + traceback.format_exc())
         notify(cfg, "Timetable sync failed", f"{e}\n\nSee logs/sync.log and debug/latest/ in the data folder")
-        return 1
+
+    try:
+        run_once(cfg, **kw)
+        log.info("Finished OK in %.0fs", time.monotonic() - started)
+        counter.set(0)
+        ping(cfg)
+        return "ok"
+    except PortalUnavailable as e:
+        n = counter.get() + 1
+        counter.set(n)
+        if n < cfg.alert_after:
+            log.warning("Portal unavailable (%d of %d tries before alerting): %s – calendar left as it was, "
+                        "retrying in %d min", n, cfg.alert_after, e, cfg.retry_minutes)
+            return "retry"
+        log.error("SYNC FAILED: portal unavailable %d times in a row: %s", n, e)
+        report(e)
+        return "retry"
+    except Exception as e:  # noqa: BLE001 – report anything else straight away
+        log.error("SYNC FAILED: %s", e)
+        log.debug(traceback.format_exc())
+        report(e)
+        return "fail"
 
 
-def sleep_until_next(cfg: Config) -> None:
-    now = datetime.now(cfg.tz)
+def next_scheduled(cfg: Config, now: datetime) -> datetime:
     candidates = []
     for d in (0, 1):
         for h in cfg.run_hours:
             t = (now + timedelta(days=d)).replace(hour=h, minute=0, second=0, microsecond=0)
             if t > now:
                 candidates.append(t)
-    nxt = min(candidates)
+    return min(candidates)
+
+
+def sleep_until_next(cfg: Config, retry: bool = False) -> None:
+    now = datetime.now(cfg.tz)
+    nxt = next_scheduled(cfg, now)
+    if retry:
+        nxt = min(nxt, now + timedelta(minutes=cfg.retry_minutes))
     log.info("Next run at %s", nxt.strftime("%a %d %b %H:%M"))
     time.sleep(max(1, (nxt - now).total_seconds()))
 
@@ -743,10 +856,11 @@ def main() -> int:
     dry = args.dry_run or os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes")
 
     if not args.loop:
-        return guarded_run(cfg, logfile, dry_run=dry, check_login_only=args.check_login)
+        status = guarded_run(cfg, logfile, dry_run=dry, check_login_only=args.check_login)
+        return {"ok": 0, "retry": 3, "fail": 1}[status]
     while True:
-        guarded_run(cfg, logfile, dry_run=dry)
-        sleep_until_next(cfg)
+        status = guarded_run(cfg, logfile, dry_run=dry)
+        sleep_until_next(cfg, retry=(status == "retry"))
 
 
 if __name__ == "__main__":
