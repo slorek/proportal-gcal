@@ -110,6 +110,7 @@ Optional phone push: install the ntfy app, subscribe to a long random topic name
        image: ghcr.io/slorek/proportal-gcal:latest
        container_name: proportal-gcal
        restart: unless-stopped
+       pull_policy: always        # recreating the app also fetches the latest version
        environment:
          PORTAL_BASE_URL: 'https://portal.example-college.ac.uk/ParentPortal'
          PORTAL_USERNAME: ''
@@ -138,9 +139,12 @@ Optional phone push: install the ntfy app, subscribe to a long random topic name
 4. **Create.** It starts with `DRY_RUN: 'true'`, so it signs in, reads every week and lists the calendar
    changes it *would* make, without writing anything. Check the container's **Logs** tab, and
    `debug/latest/…-parsed.json` in the folder from step 1, against the real timetable.
-5. Happy? Edit the application, change `DRY_RUN` to `'false'` and update it. The container is recreated and
-   runs for real straight away, then at each hour in `RUN_HOURS`. `restart: unless-stopped` brings it back
-   after a NAS reboot.
+5. Happy? Change `DRY_RUN` to `'false'`: in **Applications**, select `proportal-gcal`, click the arrow next to
+   **Edit → Recreate**, edit the YAML and click **Update**. It runs for real straight away, then at each hour in
+   `RUN_HOURS`. `restart: unless-stopped` brings it back after a NAS reboot.
+
+To change any setting later, use the same **Edit → Recreate** steps. Recreating only discards what's inside the
+container; logs and debug files are in the data folder and are kept.
 
 The settings, including the portal password and Google key, are stored in Container Station's application
 config on the NAS, so keep admin access to the NAS (and Container Station) to yourself.
@@ -170,8 +174,8 @@ In a `.env` file values aren't quoted and `$` needs no escaping.
 | Force a sync now | restart the container | `docker restart proportal-gcal` |
 | See what happened | container **Logs** tab, or `logs/sync.log` in the data folder | `docker logs --tail 100 proportal-gcal` |
 | Pause | stop the application | `docker compose stop` |
-| Update to the latest version | pull `ghcr.io/slorek/proportal-gcal:latest` again, then recreate the application | `docker compose pull && docker compose up -d` |
-| Change a setting | edit the application and update it | edit `.env`, then `docker compose up -d` |
+| Update to the latest version | **Edit → Recreate → Update** (with `pull_policy: always` it fetches the newest image); occasionally remove old images under **Images** | `docker compose pull && docker compose up -d` |
+| Change a setting | **Edit → Recreate**, change the YAML, **Update** | edit `.env`, then `docker compose up -d` |
 | New academic year | change `ACADEMIC_YEAR_ID` (e.g. `2627` → `2728`) and check the timetable link still matches `TIMETABLE_PATH` | same |
 
 Every push to `main` publishes `:latest`, and each build is also tagged `sha-<commit>`, so you can pin to a
