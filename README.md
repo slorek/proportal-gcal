@@ -34,7 +34,8 @@ Weeks that fail to load are never used to delete anything; the run is reported a
 
 ## Setup
 
-You need: a Google account that owns the target calendar, a Docker host (e.g. QNAP with Container Station), and the portal login.
+You need: a Google account that owns the target calendar, a Docker host (e.g. a QNAP with Container Station), and the portal login.
+Nothing needs building or cloning: a ready-made image is published at `ghcr.io/slorek/proportal-gcal` (Intel/AMD and ARM).
 
 ### 1. Get your portal details
 
@@ -74,41 +75,17 @@ A service account doesn't expire or need re-authorising, which suits a box that 
   Sharing settings → External sharing options for secondary calendars** and allow outside users to change calendars
   (or at least to "see all event details and manage" – the wording varies).
 
-### 4. Put the files on the NAS
+### 4. Turn the Google key into one line
 
-QNAP via SSH (Control Panel → Network & File Services → Telnet/SSH must be on):
-
-```sh
-cd /share/Container            # or any share you like
-git clone https://github.com/slorek/proportal-gcal.git
-cd proportal-gcal
-mkdir -p data
-cp .env.example .env
-```
-
-(No git on the NAS? Download the repo ZIP from GitHub and copy the folder over with File Station.)
-
-Put the Google key into `.env` as a single base64 line. On the computer you downloaded it to:
+Environment variables can't hold a multi-line file, so encode the key as a single base64 line.
+On the computer you downloaded it to:
 
 ```sh
 base64 -i ~/Downloads/proportal-gcal-xxxx.json | pbcopy     # macOS – copies it to the clipboard
 base64 -w0 ~/Downloads/proportal-gcal-xxxx.json              # Linux – prints it
 ```
 
-and paste it after `GOOGLE_SERVICE_ACCOUNT_JSON=` in `.env`. Then delete the downloaded file.
-
-(Or, instead, copy the file to `data/service-account.json` and leave `GOOGLE_SERVICE_ACCOUNT_JSON` empty.)
-
-Then edit `.env`:
-
-```sh
-vi .env
-```
-
-Fill in `PORTAL_*`, `STUDENT_REF`, `ACADEMIC_YEAR_ID`, `GOOGLE_CALENDAR_ID`. Optionally set `TITLE_MAP` to get short
-titles, e.g. `TITLE_MAP=vehicle=Light Vehicle;mathematics=GCSE Maths`.
-
-Lock the secrets down: `chmod 600 .env` (and `data/service-account.json` if you used the file).
+Keep it on the clipboard for step 6, then delete the downloaded file.
 
 ### 5. Set up failure alerts (recommended)
 
@@ -116,50 +93,95 @@ Lock the secrets down: `chmod 600 .env` (and `data/service-account.json` if you 
 
 1. Sign up → **Add Check** → Schedule: **Cron** `0 6,18 * * *` (match `RUN_HOURS`), time zone `Europe/London`, grace time **2 hours**
    (the portal can be very slow).
-2. Copy the ping URL (`https://hc-ping.com/…`) into `HEALTHCHECK_URL`.
+2. Copy the ping URL (`https://hc-ping.com/…`) for `HEALTHCHECK_URL`.
 3. It emails you on failure; the failure email includes that run's log.
 
-Optional phone push: install the ntfy app, subscribe to a long random topic name and set `NTFY_URL=https://ntfy.sh/<that-topic>`.
+Optional phone push: install the ntfy app, subscribe to a long random topic name and use `https://ntfy.sh/<that-topic>` as `NTFY_URL`.
 
-### 6. Test, then start
+### 6. Deploy in QNAP Container Station
 
-From the project folder on the NAS:
+1. In **File Station**, create a folder for the logs and debug files, e.g. `Container/proportal-gcal`
+   (on the NAS that's `/share/Container/proportal-gcal`).
+2. In **Container Station → Applications → Create**, name it `proportal-gcal` and paste:
+
+   ```yaml
+   services:
+     proportal-gcal:
+       image: ghcr.io/slorek/proportal-gcal:latest
+       container_name: proportal-gcal
+       restart: unless-stopped
+       environment:
+         PORTAL_BASE_URL: 'https://portal.example-college.ac.uk/ParentPortal'
+         PORTAL_USERNAME: ''
+         PORTAL_PASSWORD: ''
+         STUDENT_REF: ''
+         ACADEMIC_YEAR_ID: ''
+         GOOGLE_CALENDAR_ID: ''
+         GOOGLE_SERVICE_ACCOUNT_JSON: ''
+         TITLE_MAP: ''
+         HEALTHCHECK_URL: ''
+         NTFY_URL: ''
+         WEEKS_AHEAD: '6'
+         RUN_HOURS: '6,18'
+         TZ: 'Europe/London'
+         DRY_RUN: 'true'
+       volumes:
+         - /share/Container/proportal-gcal:/data
+   ```
+
+3. Fill in the values between the quotes (paste the base64 key into `GOOGLE_SERVICE_ACCOUNT_JSON`).
+   `TITLE_MAP` is optional, for short event titles, e.g. `'vehicle=Light Vehicle;mathematics=GCSE Maths'`.
+
+   > **Two quoting rules for the password (and any other value):** write a `$` as `$$`
+   > (Compose treats a single `$` as a variable), and write a `'` as `''`.
+
+4. **Create.** It starts with `DRY_RUN: 'true'`, so it signs in, reads every week and lists the calendar
+   changes it *would* make, without writing anything. Check the container's **Logs** tab, and
+   `debug/latest/…-parsed.json` in the folder from step 1, against the real timetable.
+5. Happy? Edit the application, change `DRY_RUN` to `'false'` and update it. The container is recreated and
+   runs for real straight away, then at each hour in `RUN_HOURS`. `restart: unless-stopped` brings it back
+   after a NAS reboot.
+
+The settings, including the portal password and Google key, are stored in Container Station's application
+config on the NAS, so keep admin access to the NAS (and Container Station) to yourself.
+
+#### Alternative: command line (any Docker host)
 
 ```sh
-docker compose run --rm proportal-gcal --check-login   # can you sign in?
-docker compose run --rm proportal-gcal --dry-run       # reads all weeks, shows what it WOULD change
-```
-
-The first run takes a minute longer while it installs its Python packages into `data/.pylib`.
-Check the dry-run output (or `data/debug/latest/parsed.json`) looks like the timetable, then start it for real:
-
-```sh
+mkdir -p proportal-gcal/data && cd proportal-gcal
+curl -fsSLO https://raw.githubusercontent.com/slorek/proportal-gcal/main/docker-compose.yml
+curl -fsSL  https://raw.githubusercontent.com/slorek/proportal-gcal/main/.env.example -o .env
+chmod 600 .env && vi .env                                   # fill in, paste the key after GOOGLE_SERVICE_ACCOUNT_JSON=
+docker compose pull
+docker compose run --rm proportal-gcal --check-login        # can you sign in?
+docker compose run --rm proportal-gcal --dry-run            # shows what it WOULD change
 docker compose up -d
-docker logs -f proportal-gcal     # Ctrl+C to stop watching
 ```
 
-It runs immediately and then at each hour in `RUN_HOURS`. `restart: unless-stopped` brings it back after a NAS reboot.
-
-*Prefer the Container Station UI?* **Applications → Create**, paste `docker-compose.yml`, and change `./` and `./data`
-in `volumes` and `.env` in `env_file` to absolute paths (e.g. `/share/Container/proportal-gcal`).
+In a `.env` file values aren't quoted and `$` needs no escaping.
+(Instead of the env var you can also put the key file at `data/service-account.json`.)
 
 ---
 
 ## Everyday use
 
-| Want to… | Do |
-|---|---|
-| Force a sync now | `docker restart proportal-gcal` |
-| See what happened | `docker logs --tail 100 proportal-gcal` or `data/logs/sync.log` |
-| Pause | `docker compose stop` |
-| Update | `git pull && docker restart proportal-gcal` |
-| New academic year | change `ACADEMIC_YEAR_ID` (e.g. `2627` → `2728`) and check the timetable link still matches `TIMETABLE_PATH` |
+| Want to… | Container Station | Command line |
+|---|---|---|
+| Force a sync now | restart the container | `docker restart proportal-gcal` |
+| See what happened | container **Logs** tab, or `logs/sync.log` in the data folder | `docker logs --tail 100 proportal-gcal` |
+| Pause | stop the application | `docker compose stop` |
+| Update to the latest version | pull `ghcr.io/slorek/proportal-gcal:latest` again, then recreate the application | `docker compose pull && docker compose up -d` |
+| Change a setting | edit the application and update it | edit `.env`, then `docker compose up -d` |
+| New academic year | change `ACADEMIC_YEAR_ID` (e.g. `2627` → `2728`) and check the timetable link still matches `TIMETABLE_PATH` | same |
+
+Every push to `main` publishes `:latest`, and each build is also tagged `sha-<commit>`, so you can pin to a
+known-good version by using that tag in place of `latest`.
 
 ---
 
 ## When something goes wrong
 
-Every run overwrites `data/debug/latest/` with:
+Every run overwrites `debug/latest/` in the data folder with:
 
 | File | What it is |
 |---|---|
@@ -168,7 +190,7 @@ Every run overwrites `data/debug/latest/` with:
 | `*-parsed.json` | the lessons read from each week, and any per-week error |
 | `*-actions.json` | the calendar inserts/updates/deletes it decided on |
 
-Plus the full log in `data/logs/sync.log` (rotated, last ~5 MB). Set `DEBUG=1` in `.env` for request-level logging.
+Plus the full log in `logs/sync.log` (rotated, last ~5 MB). Both are in the data folder (`/share/Container/proportal-gcal` in the setup above). Set `DEBUG` to `1` for request-level logging.
 
 | Symptom | Likely cause |
 |---|---|
@@ -177,7 +199,7 @@ Plus the full log in `data/logs/sync.log` (rotated, last ~5 MB). Set `DEBUG=1` i
 | `no 'Week Beginning' date box` / `timetable table not found` | the college upgraded the portal and the page changed – check `TIMETABLE_PATH` against your timetable link, then look at the saved HTML |
 | `portal returned week of X, asked for Y` | the week picker ignored the date; look at the saved week HTML |
 | Lessons on the wrong day or missing fields | compare `parsed.json` with the saved week HTML |
-| `No Google credentials` / `…is not valid JSON` | `GOOGLE_SERVICE_ACCOUNT_JSON` empty or mangled (re-run the base64 command), or `data/service-account.json` missing |
+| `No Google credentials` / `…is not valid JSON` | `GOOGLE_SERVICE_ACCOUNT_JSON` empty or cut short when pasting – re-run the base64 command and paste again |
 | Google `403` / `404` | calendar not shared with the service account email, or wrong `GOOGLE_CALENDAR_ID` |
 
 The debug files contain the student's personal details (name, photo URL, timetable, possibly attendance).
@@ -197,7 +219,7 @@ The debug files contain the student's personal details (name, photo URL, timetab
 | `GOOGLE_SERVICE_ACCOUNT_JSON` | empty | service account key, base64 or raw JSON; takes priority over the file |
 | `GOOGLE_SERVICE_ACCOUNT_FILE` | `/data/service-account.json` | used if the variable above is empty |
 | `WEEKS_AHEAD` | `6` | weeks synced, starting with the current one |
-| `RUN_HOURS` | `6,18` | local hours for `--loop` |
+| `RUN_HOURS` | `6,18` | local hours to run (the container also runs once on start) |
 | `TZ` | `Europe/London` | |
 | `TITLE_MAP` | empty | `needle=Title;needle2=Title2` |
 | `DRY_RUN` | `false` | |
@@ -210,7 +232,10 @@ The debug files contain the student's personal details (name, photo URL, timetab
 ```sh
 pip install -r requirements.txt pytest
 python -m pytest -q
+docker build -t proportal-gcal .      # local image
 ```
+
+CI (`.github/workflows/ci.yml`) runs the tests on every push and, if they pass, publishes the multi-arch image to GHCR.
 
 The tests use a synthetic copy of the timetable grid (made-up names and codes), so no portal access is needed.
 If your college's page is laid out differently, a redacted copy of one week's HTML is the most useful thing to include in an issue.

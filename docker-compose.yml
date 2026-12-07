@@ -1,14 +1,11 @@
+# Command-line route (docker compose up -d) using a .env file next to this one.
+# For the QNAP Container Station UI, use the compose block in the README instead.
 services:
   proportal-gcal:
-    image: python:3.12-slim
+    image: ghcr.io/slorek/proportal-gcal:latest
+    build: .
     container_name: proportal-gcal
     restart: unless-stopped
     env_file: .env
-    environment:
-      DATA_DIR: /data
-      GOOGLE_SERVICE_ACCOUNT_FILE: /data/service-account.json
     volumes:
-      - ./:/app:ro
       - ./data:/data
-    entrypoint: ["sh", "/app/entrypoint.sh"]
-    command: ["--loop"]

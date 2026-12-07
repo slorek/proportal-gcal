@@ -709,7 +709,7 @@ def guarded_run(cfg: Config, logfile: Path, **kw) -> int:
             f.seek(mark)
             tail = f.read().decode("utf-8", "replace")
         ping(cfg, "/fail", tail + "\n" + traceback.format_exc())
-        notify(cfg, "Timetable sync failed", f"{e}\n\nLogs: data/logs/sync.log, pages: data/debug/latest/")
+        notify(cfg, "Timetable sync failed", f"{e}\n\nSee logs/sync.log and debug/latest/ in the data folder")
         return 1
 
 
