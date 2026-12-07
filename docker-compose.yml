@@ -1,0 +1,14 @@
+services:
+  proportal-gcal:
+    image: python:3.12-slim
+    container_name: proportal-gcal
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+      GOOGLE_SERVICE_ACCOUNT_FILE: /data/service-account.json
+    volumes:
+      - ./:/app:ro
+      - ./data:/data
+    entrypoint: ["sh", "/app/entrypoint.sh"]
+    command: ["--loop"]
